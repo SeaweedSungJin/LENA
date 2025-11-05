@@ -1,8 +1,27 @@
 import csv
 import os
-GLD_image_path = "/PATH/TO/GLDv2" 
-iNat_image_path = "/PATH/TO/inaturalist"
+
+GLD_image_path = "/dataset/landmarks"
+iNat_image_path = "/dataset/inaturalist"
 infoseek_test_path = "/PATH/TO/InfoSeek/val"
+
+
+def _resolve_landmark_image(image_id: str) -> str:
+    """Locate a landmark image by searching train/test/index splits and extensions."""
+    rel_dir = os.path.join(image_id[0], image_id[1], image_id[2])
+    rel_name = os.path.join(rel_dir, image_id)
+    for split in ("train", "test", "index"):
+        base = os.path.join(GLD_image_path, split)
+        if not os.path.isdir(base):
+            continue
+        for ext in (".jpg", ".JPEG"):
+            candidate = os.path.join(base, rel_name + ext)
+            if os.path.exists(candidate):
+                return candidate
+    raise FileNotFoundError(
+        f"Landmark image {image_id} not found under {GLD_image_path}/(train|test|index)"
+    )
+
 
 def get_image(image_id, dataset_name, iNat_id2name=None):
     """_summary_
@@ -14,7 +33,7 @@ def get_image(image_id, dataset_name, iNat_id2name=None):
         file_name = iNat_id2name[image_id]
         image_path = os.path.join(iNat_image_path, file_name)
     elif dataset_name == "landmarks":
-        image_path = os.path.join(GLD_image_path, image_id[0], image_id[1], image_id[2], image_id + ".jpg")
+        image_path = _resolve_landmark_image(image_id)
     elif dataset_name == "infoseek":
         if os.path.exists(os.path.join(infoseek_test_path, image_id + ".jpg")):
             image_path = os.path.join(infoseek_test_path, image_id + ".jpg")
@@ -31,7 +50,7 @@ def load_csv_data(test_file):
         test_header = next(reader)
         for row in reader:
             try: 
-                if (row[test_header.index("question_type")] == "automatic" or row[test_header.index("question_type")] == "templated" or row[test_header.index("question_type")] == "multi_answer" or row[test_header.index("question_type")] == "infoseek"): 
+                if (row[test_header.index("question_type")] == "automatic" or row[test_header.index("question_type")] == "templated" or row[test_header.index("question_type")] == "multi_answer"  or row[test_header.index("question_type")] == "2_hop" or row[test_header.index("question_type")] == "infoseek"): 
                     test_list.append(row)
             except:
                 # print row and line number

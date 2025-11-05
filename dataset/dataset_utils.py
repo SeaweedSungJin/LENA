@@ -5,6 +5,23 @@ iNat_image_path = "/PATH/TO/inaturalist"
 infoseek_train_path = "/PATH/TO/InfoSeek/train"
 
 
+def _resolve_gld_image(image_id: str) -> str:
+    """Locate GLD image across splits; handles .jpg/.JPEG."""
+    rel_dir = os.path.join(image_id[0], image_id[1], image_id[2])
+    rel_name = os.path.join(rel_dir, image_id)
+    for split in ("train", "test", "index"):
+        base = os.path.join(GLD_image_path, split)
+        if not os.path.isdir(base):
+            continue
+        for ext in (".jpg", ".JPEG"):
+            candidate = os.path.join(base, rel_name + ext)
+            if os.path.exists(candidate):
+                return candidate
+    raise FileNotFoundError(
+        f"GLD image {image_id} not found under {GLD_image_path}/(train|test|index)"
+    )
+
+
 def get_image(image_id, dataset_name, iNat_id2name=None):
     """Get the image file by image_id.
     Dataset details:
@@ -26,9 +43,7 @@ def get_image(image_id, dataset_name, iNat_id2name=None):
         file_name = iNat_id2name[image_id]
         image_path = os.path.join(iNat_image_path, file_name)
     elif dataset_name == "landmarks":
-        image_path = os.path.join(
-            GLD_image_path, image_id[0], image_id[1], image_id[2], image_id + ".jpg"
-        )
+        image_path = _resolve_gld_image(image_id)
     elif dataset_name == "infoseek":
         if os.path.exists(os.path.join(infoseek_train_path, image_id + ".jpg")):
             image_path = os.path.join(infoseek_train_path, image_id + ".jpg")

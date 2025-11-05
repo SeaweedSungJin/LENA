@@ -411,15 +411,32 @@ class ClipRetriever(Retriever):
             load_index_path: The path to load the faiss index.
         """
         if load_index_path is not None:
+            # Always load the CPU index first
             self.faiss_index = read_index(
                 os.path.join(load_index_path, "kb_index.faiss")
             )
-            res = faiss.StandardGpuResources()
-            self.faiss_index = faiss.index_cpu_to_gpu(res, 0, self.faiss_index)
-            with open(os.path.join(load_index_path + "kb_index_ids.pkl"), "rb") as f:
+
+            # Load index id mapping with robust path join (no reliance on trailing slash)
+            ids_pkl_path = os.path.join(load_index_path, "kb_index_ids.pkl")
+            with open(ids_pkl_path, "rb") as f:
                 self.faiss_index_ids = pickle.load(f)
 
-            print("Faiss index loaded with {} entries.".format(self.faiss_index.ntotal))
+            # Try to move to GPU when available; otherwise, keep CPU index
+            moved_to_gpu = False
+            try:
+                if hasattr(faiss, "StandardGpuResources"):
+                    res = faiss.StandardGpuResources()
+                    self.faiss_index = faiss.index_cpu_to_gpu(res, 0, self.faiss_index)
+                    moved_to_gpu = True
+            except Exception as e:
+                print(
+                    f"[FAISS] GPU acceleration unavailable or failed ({e}). Using CPU index instead."
+                )
+
+            loc = "GPU" if moved_to_gpu else "CPU"
+            print(
+                f"Faiss index loaded on {loc} with {self.faiss_index.ntotal} entries."
+            )
         return
 
     def prepare_faiss_index(self):
@@ -512,7 +529,9 @@ class ClipRetriever(Retriever):
         assert self.faiss_index and self.faiss_index_ids is not None
         query = image_score.float()
         query = torch.nn.functional.normalize(query)
-        D, I = self.faiss_index.search(query, top_k)
+        # Use CPU numpy for FAISS search to support CPU index
+        query_np = query.detach().cpu().contiguous().numpy().astype("float32")
+        D, I = self.faiss_index.search(query_np, top_k)
         top_k_entries = []
         for i in range(top_k):  # for each image in the top k
             if return_entry_list:
@@ -566,7 +585,8 @@ class ClipRetriever(Retriever):
         assert self.faiss_index and self.faiss_index_ids is not None
         query = image_scores.float()
         query = torch.nn.functional.normalize(query, dim=-1)
-        Ds, Is = self.faiss_index.search(query, top_k)
+        query_np = query.detach().cpu().contiguous().numpy().astype("float32")
+        Ds, Is = self.faiss_index.search(query_np, top_k)
         top_k_list = []
         for D, I in zip(Ds, Is):
             top_k_entries = []

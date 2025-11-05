@@ -102,7 +102,7 @@ def _adjust_prompt_length(prompt, desired_token_length):
 
     if pseudo_tokenizer is None:
         pseudo_tokenizer = AutoTokenizer.from_pretrained(
-            "mistralai/Mistral-7B-Instruct-v0.2"
+            "mistralai/Mistral-7B-Instruct-v0.2", use_fast=False
         )
 
     # Tokenize the prompt
@@ -137,33 +137,137 @@ class AnswerGenerator:
 
 
 class MistralAnswerGenerator(AnswerGenerator):
-    """Mistral Question generator for EchoSight."""
+    """Mistral/Vicuna (HF CausalLM) answer generator for EchoSight."""
 
-    def __init__(self, device, model_path, use_embedding_model=False):
-        """Initialize the QuestionGenerator class.
+    def __init__(
+        self,
+        device,
+        model_path,
+        use_embedding_model=False,
+        device_map=None,
+        load_in_8bit=False,
+        load_in_4bit=False,
+        max_memory=None,
+        torch_dtype: str | None = "bfloat16",
+    ):
+        """Initialize the generator.
 
         Args:
-            device: The device to use for the model.
-            model_path: The model to load.
-            use_embedding_model: Whether to use the embedding model. Deprecated in the current version.
+            device: single-device string like 'cuda:0'. Ignored if device_map is not None.
+            model_path: HF repo id or local path.
+            use_embedding_model: deprecated.
+            device_map: None for single GPU, or 'auto' to shard across GPUs/CPU.
+            load_in_8bit: quantize with 8-bit (bitsandbytes required).
+            load_in_4bit: quantize with 4-bit (bitsandbytes required).
+            max_memory: optional max memory map, dict or string "0:20GiB,1:20GiB,cpu:60GiB".
+            torch_dtype: 'float16' | 'bfloat16' | 'auto'.
         """
         super().__init__()
         self.device = device
         self.model_path = model_path
+        self.device_map = device_map
+        self.load_in_8bit = load_in_8bit
+        self.load_in_4bit = load_in_4bit
+        self.max_memory = max_memory
+        self.torch_dtype = torch_dtype
         self._load_model()
         if use_embedding_model:
             self._load_embedding()
         else:
             self.emb = None
 
+    def _parse_max_memory(self, mm):
+        if mm is None:
+            return None
+        if isinstance(mm, dict):
+            return mm
+        if isinstance(mm, str):
+            out = {}
+            for kv in mm.split(","):
+                k, v = kv.split(":")
+                k = k.strip()
+                v = v.strip()
+                if k.isdigit():
+                    out[int(k)] = v
+                else:
+                    out[k] = v
+            return out
+        return None
+
+    def _resolve_dtype(self):
+        if self.torch_dtype is None or self.torch_dtype == "auto":
+            return None
+        td = self.torch_dtype.lower()
+        if td in ("fp16", "float16", "half"):
+            return torch.float16
+        if td in ("bf16", "bfloat16"):
+            return torch.bfloat16
+        return None
+
     def _load_model(self):
-        """Load the model."""
+        """Load the model with optional sharding/quantization."""
         disable_torch_init()
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            self.model_path, torch_dtype=torch.bfloat16
-        ).eval()
-        self.model.to(self.device)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_path, use_fast=False)
+        kwargs = {"low_cpu_mem_usage": True}
+        dtype = self._resolve_dtype()
+        if dtype is not None:
+            kwargs["torch_dtype"] = dtype
+        # ------------------------------------------------------------------
+        # Multi-GPU friendly defaults
+        # If device_map is not provided (single), prefer sharding across GPUs
+        # when available. Also provide a conservative max_memory map.
+        # ------------------------------------------------------------------
+        gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        eff_device_map = self.device_map
+        if (eff_device_map is None or (isinstance(eff_device_map, str) and eff_device_map.strip().lower() == "single")) and gpu_count >= 2:
+            eff_device_map = "auto"
+        if eff_device_map is not None:
+            kwargs["device_map"] = eff_device_map
+            mm = self._parse_max_memory(self.max_memory)
+            if mm is None and isinstance(eff_device_map, str) and eff_device_map == "auto":
+                # Default to ~20GiB per 24GiB card to avoid OOM
+                mm = {i: "20GiB" for i in range(gpu_count)}
+                mm["cpu"] = "120GiB"
+            if mm is not None:
+                kwargs["max_memory"] = mm
+        if self.load_in_8bit:
+            kwargs["load_in_8bit"] = True
+        if self.load_in_4bit:
+            kwargs["load_in_4bit"] = True
+            # optional 4-bit config
+            kwargs["bnb_4bit_compute_dtype"] = dtype or torch.float16
+            kwargs["bnb_4bit_quant_type"] = "nf4"
+            kwargs["bnb_4bit_use_double_quant"] = True
+
+        # Try loading, with graceful fallbacks on OOM
+        try:
+            self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **kwargs).eval()
+        except torch.cuda.OutOfMemoryError:
+            # Fallback 1: enable 8-bit if not already set
+            if not self.load_in_8bit:
+                kwargs["load_in_8bit"] = True
+                kwargs.pop("load_in_4bit", None)
+                try:
+                    self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **kwargs).eval()
+                except torch.cuda.OutOfMemoryError:
+                    # Fallback 2: force 'auto' map with CPU offload and tighter per-GPU budget
+                    kwargs["device_map"] = "auto"
+                    mm = {i: "18GiB" for i in range(gpu_count)} if gpu_count > 0 else {}
+                    mm["cpu"] = "160GiB"
+                    kwargs["max_memory"] = mm
+                    self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **kwargs).eval()
+            else:
+                # Already in 8-bit: try with CPU offload + smaller budget
+                kwargs["device_map"] = "auto"
+                mm = {i: "18GiB" for i in range(gpu_count)} if gpu_count > 0 else {}
+                mm["cpu"] = "160GiB"
+                kwargs["max_memory"] = mm
+                self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **kwargs).eval()
+
+        # Only move if not using device_map at all
+        if (self.device_map is None or (isinstance(self.device_map, str) and self.device_map.strip().lower() == "single")) \
+            and kwargs.get("device_map") is None and hasattr(self, "device") and self.device:
+            self.model.to(self.device)
 
     @torch.no_grad()
     def llm_answering(
@@ -234,7 +338,16 @@ class MistralAnswerGenerator(AnswerGenerator):
 
 
 class LLaMA3AnswerGenerator(AnswerGenerator):
-    def __init__(self, device, model_path):
+    def __init__(
+        self,
+        device,
+        model_path,
+        device_map=None,
+        load_in_8bit=False,
+        load_in_4bit=False,
+        max_memory=None,
+        torch_dtype: str | None = "bfloat16",
+    ):
         """Initialize the QuestionGenerator class.
 
         Args:
@@ -244,20 +357,65 @@ class LLaMA3AnswerGenerator(AnswerGenerator):
         super().__init__()
         self.device = device
         self.model_path = model_path
+        self.device_map = device_map
+        self.load_in_8bit = load_in_8bit
+        self.load_in_4bit = load_in_4bit
+        self.max_memory = max_memory
+        self.torch_dtype = torch_dtype
         self._load_model()
 
-    def _load_model(self):
-        """Load the model.
+    def _parse_max_memory(self, mm):
+        if mm is None:
+            return None
+        if isinstance(mm, dict):
+            return mm
+        if isinstance(mm, str):
+            out = {}
+            for kv in mm.split(","):
+                k, v = kv.split(":")
+                k = k.strip()
+                v = v.strip()
+                if k.isdigit():
+                    out[int(k)] = v
+                else:
+                    out[k] = v
+            return out
+        return None
 
-        Args:
-            model_path: The model to load.
-        """
+    def _resolve_dtype(self):
+        if self.torch_dtype is None or self.torch_dtype == "auto":
+            return None
+        td = self.torch_dtype.lower()
+        if td in ("fp16", "float16", "half"):
+            return torch.float16
+        if td in ("bf16", "bfloat16"):
+            return torch.bfloat16
+        return None
+
+    def _load_model(self):
+        """Load the model with optional sharding/quantization."""
         disable_torch_init()
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            self.model_path, torch_dtype=torch.bfloat16
-        ).eval()
-        self.model.to(self.device)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_path, use_fast=False)
+        kwargs = {"low_cpu_mem_usage": True}
+        dtype = self._resolve_dtype()
+        if dtype is not None:
+            kwargs["torch_dtype"] = dtype
+        if self.device_map is not None:
+            kwargs["device_map"] = self.device_map
+            mm = self._parse_max_memory(self.max_memory)
+            if mm is not None:
+                kwargs["max_memory"] = mm
+        if self.load_in_8bit:
+            kwargs["load_in_8bit"] = True
+        if self.load_in_4bit:
+            kwargs["load_in_4bit"] = True
+            kwargs["bnb_4bit_compute_dtype"] = dtype or torch.float16
+            kwargs["bnb_4bit_quant_type"] = "nf4"
+            kwargs["bnb_4bit_use_double_quant"] = True
+
+        self.model = AutoModelForCausalLM.from_pretrained(self.model_path, **kwargs).eval()
+        if self.device_map is None and hasattr(self, "device") and self.device:
+            self.model.to(self.device)
 
     @torch.no_grad()
     def llm_answering(

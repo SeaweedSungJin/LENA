@@ -37,12 +37,29 @@ from transformers.modeling_outputs import (
     SequenceClassifierOutput,
     TokenClassifierOutput,
 )
-from transformers.modeling_utils import (
-    PreTrainedModel,
-    apply_chunking_to_forward,
-    find_pruneable_heads_and_indices,
-    prune_linear_layer,
-)
+from transformers.modeling_utils import PreTrainedModel
+
+# transformers >= 4.44 shuffle utility locations; add robust fallbacks
+try:
+    from transformers.modeling_utils import apply_chunking_to_forward
+except Exception:
+    try:
+        from transformers.utils import apply_chunking_to_forward
+    except Exception:
+        def apply_chunking_to_forward(forward_fn, chunk_size, chunk_dim, *input_tensors, **kwargs):
+            return forward_fn(*input_tensors, **kwargs)
+
+try:
+    from transformers.modeling_utils import (
+        find_pruneable_heads_and_indices,
+        prune_linear_layer,
+    )
+except Exception:
+    # Import from BERT modeling as a fallback (same implementations)
+    from transformers.models.bert.modeling_bert import (
+        find_pruneable_heads_and_indices,
+        prune_linear_layer,
+    )
 from transformers.utils import logging
 from transformers.models.bert.configuration_bert import BertConfig
 from lavis.common.utils import get_abs_path

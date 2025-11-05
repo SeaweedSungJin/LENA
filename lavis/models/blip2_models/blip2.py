@@ -95,6 +95,40 @@ class Blip2Base(BaseModel):
 
         state_dict = checkpoint["model"]
 
+        # Handle vocab size mismatches for QFormer LM head caused by tokenizer differences
+        vocab_keys = [
+            "Qformer.cls.predictions.bias",
+            "Qformer.cls.predictions.decoder.weight",
+        ]
+        for key in vocab_keys:
+            if key in state_dict and hasattr(self, "Qformer"):
+                target_param = dict(self.named_parameters()).get(key, None)
+                if target_param is None:
+                    # decoder.weight lives in buffers? fetch via state_dict of model
+                    target_param = self.state_dict().get(key, None)
+                if target_param is None:
+                    continue
+                src_tensor = state_dict[key]
+                tgt_shape = target_param.shape
+                if src_tensor.shape != tgt_shape:
+                    logging.warning(
+                        f"Reshaping {key} from {tuple(src_tensor.shape)} to {tuple(tgt_shape)} to match current tokenizer."
+                    )
+                    if src_tensor.numel() > target_param.numel():
+                        # trim extra tokens
+                        if src_tensor.dim() == 1:
+                            state_dict[key] = src_tensor[: tgt_shape[0]]
+                        else:
+                            state_dict[key] = src_tensor[: tgt_shape[0], : tgt_shape[1]]
+                    else:
+                        # pad with zeros for missing tokens
+                        padded = torch.zeros_like(target_param)
+                        if src_tensor.dim() == 1:
+                            padded[: src_tensor.shape[0]] = src_tensor
+                        else:
+                            padded[: src_tensor.shape[0], : src_tensor.shape[1]] = src_tensor
+                        state_dict[key] = padded
+
         msg = self.load_state_dict(state_dict, strict=False)
 
         # logging.info("Missing keys {}".format(msg.missing_keys))

@@ -58,6 +58,7 @@ class QFormerRerankerDataset(torch.utils.data.Dataset):
                     row[self.header.index("question_type")] == "automatic"
                     or row[self.header.index("question_type")] == "templated"
                     or row[self.header.index("question_type")] == "multi_answer"
+                    or row[self.header.index("question_type")] == "2_hop"
                     or row[self.header.index("question_type")] == "infoseek"
                 ):
                     self.url_list.append(row[self.header.index("wikipedia_url")])
